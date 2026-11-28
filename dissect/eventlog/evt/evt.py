@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, BinaryIO
 
 from dissect.eventlog.evt.c_evt import c_evt
+from dissect.eventlog.evt.source import MappedStream, RecordSource, SourceMap
 from dissect.eventlog.exceptions import Error
 
 EVENTLOGRECORD_SIZE = len(c_evt.EVENTLOGRECORD)
@@ -36,7 +37,9 @@ Record = namedtuple(  # noqa: PYI024
         "Strings",
         "Data",
         "record",
+        "source",
     ],
+    defaults=(None,),
 )
 
 BLOCK_SIZE = 4096
@@ -147,8 +150,8 @@ class Evt:
                     continue
 
             next_pos = pos + record.Length
+            source_map = SourceMap.contiguous(pos, record.Length)
 
-            buffer = fh
             if next_pos > self.size:
                 # if record is truncated (record length is below the file size),
                 # the log file might've been rotated. It means missing record data
@@ -160,12 +163,8 @@ class Evt:
                 part1_size = self.size - pos
                 part2_size = record.Length - part1_size
 
-                data_part1 = fh.read(part1_size)
+                source_map = SourceMap.wrapped(pos, part1_size, self._post_header_offset, part2_size)
 
-                fh.seek(self._post_header_offset)
-                data_part2 = fh.read(part2_size)
-
-                buffer = io.BytesIO(data_part1 + data_part2)
                 next_pos = self._post_header_offset + part2_size
 
             elif next_pos == self.size:
@@ -178,7 +177,9 @@ class Evt:
                 fh.seek(pos + record.Length)
                 continue
 
-            yield parse_record(record, buffer)
+            stream = MappedStream(fh, source_map)
+            stream.seek(EVENTLOGRECORD_SIZE)
+            yield parse_record(record, stream, source_map)
 
             last_pos = pos
             fh.seek(next_pos)
@@ -201,31 +202,66 @@ def find_needle(fh: BinaryIO, needle: bytes) -> Iterator[int]:
         fh.seek(offset + BLOCK_SIZE - overlap_len)
 
 
-def parse_record(record: c_evt.EVENTLOGRECORD, buf: BinaryIO) -> Record:
-    pos = buf.tell()
+def parse_record(
+    record: c_evt.EVENTLOGRECORD,
+    buf: BinaryIO,
+    source_map: SourceMap | None = None,
+) -> Record:
+    """Parse the body of an ``EVENTLOGRECORD`` into a :class:`Record`.
+
+    ``buf`` is positioned just after the record header and exposes the record in
+    logical record coordinates. When no ``source_map`` is provided, physical
+    provenance is resolved relative to the start of the provided buffer, which keeps
+    scraping-style callers that hand over a standalone record chunk working.
+    """
+    if source_map is None:
+        # The buffer is an isolated chunk starting with the record header. Its logical
+        # coordinates are therefore its physical coordinates within that chunk.
+        length = len(buf.getvalue()) if hasattr(buf, "getvalue") else record.Length
+        source_map = SourceMap.contiguous(0, length)
+        buf = MappedStream(buf, source_map)
+        buf.seek(EVENTLOGRECORD_SIZE)
 
     source = c_evt.wchar[None](buf)
-    computer = c_evt.wchar[None](buf)
+    source_span = (EVENTLOGRECORD_SIZE, buf.tell())
 
-    # pos value is a position after a record header has been read
-    # but UserSidOffset, StringOffset and DataOffset are all relative
-    # to the start of the record
-    record_start = pos - EVENTLOGRECORD_SIZE
+    computer = c_evt.wchar[None](buf)
+    computer_span = (source_span[1], buf.tell())
 
     sid = b""
+    sid_span = None
     if record.UserSidLength > 0:
-        buf.seek(record_start + record.UserSidOffset)
+        buf.seek(record.UserSidOffset)
+        sid_start = buf.tell()
         sid = buf.read(record.UserSidLength)
+        sid_span = (sid_start, buf.tell())
 
     fields = []
+    string_spans: list[tuple[int, int]] = []
     if record.StringOffset > 0:
-        buf.seek(record_start + record.StringOffset)
-        fields = [c_evt.wchar[None](buf) for _ in range(record.NumStrings)]
+        buf.seek(record.StringOffset)
+        for _ in range(record.NumStrings):
+            string_start = buf.tell()
+            fields.append(c_evt.wchar[None](buf))
+            string_spans.append((string_start, buf.tell()))
 
     data = b""
+    data_span = None
     if record.DataLength > 0:
-        buf.seek(record_start + record.DataOffset)
+        buf.seek(record.DataOffset)
+        data_start = buf.tell()
         data = buf.read(record.DataLength)
+        data_span = (data_start, buf.tell())
+
+    record_source = RecordSource(
+        record=source_map.physical_ranges(0, record.Length),
+        header=source_map.physical_ranges(0, EVENTLOGRECORD_SIZE),
+        source_name=source_map.physical_span(*source_span),
+        computer_name=source_map.physical_span(*computer_span),
+        user_sid=source_map.physical_span(*sid_span) if sid_span else (),
+        strings=tuple(source_map.physical_span(start, end) for start, end in string_spans),
+        data=source_map.physical_span(*data_span) if data_span else (),
+    )
 
     return Record(
         record.RecordNumber,
@@ -244,6 +280,7 @@ def parse_record(record: c_evt.EVENTLOGRECORD, buf: BinaryIO) -> Record:
         fields,
         data,
         record,
+        record_source,
     )
 
 
