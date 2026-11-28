@@ -6,9 +6,12 @@ from uuid import UUID
 import dissect.eventlog.wevt.wevt_object as wevt_objects
 from dissect.eventlog.exceptions import UnknownSignatureException
 from dissect.eventlog.wevt.c_wevt import c_wevt
+from dissect.eventlog.wevt.task_evidence import TaskEvidenceCollection, task_evidence_from_wevt
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from dissect.eventlog.wevt.task_evidence import TaskEvidence
 
 
 class CRIM:
@@ -34,6 +37,18 @@ class CRIM:
         """Get the WEVT object for a specific provider."""
         for event_provider in self.header.event_providers:
             yield WEVT(event_provider, self.fh)
+
+    def task_evidence(self) -> TaskEvidenceCollection:
+        """Collect the task evidence of every provider in this resource.
+
+        Each provider contributes only its own ``TASK`` definitions, and every record
+        keeps the provider it belongs to. Reading the evidence does not consume or
+        modify the provider objects, which can still be iterated as before.
+        """
+        evidence: list[TaskEvidence] = []
+        for provider in self.wevt_headers():
+            evidence.extend(provider.task_evidence())
+        return TaskEvidenceCollection(evidence)
 
 
 class WEVT:
@@ -88,6 +103,15 @@ class WEVT:
     @property
     def size(self) -> int:
         return self.header.size
+
+    def task_evidence(self) -> Iterator[TaskEvidence]:
+        """Yield the evidence for every task definition declared by this provider.
+
+        The task identifiers are scoped to :attr:`provider_id`, and every record keeps
+        its own name source and message reference. Iterating this does not change the
+        objects returned by iterating the provider itself.
+        """
+        return task_evidence_from_wevt(self)
 
 
 class WEVT_TYPE:
