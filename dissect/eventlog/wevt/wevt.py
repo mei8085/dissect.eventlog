@@ -6,9 +6,12 @@ from uuid import UUID
 import dissect.eventlog.wevt.wevt_object as wevt_objects
 from dissect.eventlog.exceptions import UnknownSignatureException
 from dissect.eventlog.wevt.c_wevt import c_wevt
+from dissect.eventlog.wevt.event_definition import EventDefinitions, event_definitions_from_wevt
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from dissect.eventlog.wevt.event_definition import EventDefinition
 
 
 class CRIM:
@@ -34,6 +37,22 @@ class CRIM:
         """Get the WEVT object for a specific provider."""
         for event_provider in self.header.event_providers:
             yield WEVT(event_provider, self.fh)
+
+    def event_definitions(self) -> EventDefinitions:
+        """Look up the event definitions of every provider in this resource.
+
+        Each definition keeps the provider that published it and resolves its
+        channel, task, opcode and level references only against that provider's
+        declared elements. Definitions with the same event identifier remain
+        separately addressable, including different versions of one identifier.
+
+        Reading the definitions does not consume or modify the providers, which
+        can still be traversed in the usual way.
+        """
+        definitions: list[EventDefinition] = []
+        for provider in self.wevt_headers():
+            definitions.extend(provider.event_definitions())
+        return EventDefinitions(definitions)
 
 
 class WEVT:
@@ -88,6 +107,20 @@ class WEVT:
     @property
     def size(self) -> int:
         return self.header.size
+
+    def event_definitions(self) -> EventDefinitions:
+        """Look up the event definitions published by this provider.
+
+        Every definition is scoped to :attr:`provider_id`, and its channel,
+        task, opcode and level references are resolved only against elements
+        this provider declares. References that cannot be proven keep their raw
+        value and offset instead of being completed from a neighbouring
+        definition.
+
+        Reading the definitions does not change the objects returned when
+        iterating the provider itself.
+        """
+        return EventDefinitions(event_definitions_from_wevt(self))
 
 
 class WEVT_TYPE:
