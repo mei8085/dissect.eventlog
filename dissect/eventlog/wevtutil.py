@@ -68,19 +68,22 @@ class WevtutilWrapper:
                 continue
             self.fullmap(e, [*path, element], value_collection)
 
+        location = "/".join(itertools.chain((elem.tag for elem in path[1:]), [element.tag]))
+
         if element.text:
             if element.tag == "Data" and "Name" in element.attrib:
-                value_collection[element.attrib["Name"]] = element.text
+                native_name = element.attrib["Name"]
+                value_collection.add_field(native_name, element.text, name=native_name, location=location)
             else:
                 pathstr = "_".join(itertools.chain((elem.tag for elem in path[2:]), [element.tag]))
 
-                value_collection[pathstr] = element.text
+                value_collection.add_field(pathstr, element.text, name=element.tag, location=location)
 
         for key, value in element.attrib.items():
             if element.tag == "Data" and key == "Name":
                 continue
 
             pathstr = "_".join(itertools.chain((elem.tag for elem in path[2:]), [element.tag, key]))
-            value_collection[pathstr] = value
+            value_collection.add_field(pathstr, value, name=key, location=location)
 
         return value_collection

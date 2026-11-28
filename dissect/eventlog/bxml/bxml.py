@@ -137,6 +137,25 @@ TYPE_READERS: dict[BxmlType, Callable[[BinaryIO], Any]] = {
 }
 
 
+def materialize(value: Any) -> Any:
+    """Resolve lazy BXML placeholders into materialized Python values.
+
+    Templates are cached per chunk and their :class:`BxmlSub` placeholders are reused across
+    events, with their values overwritten while the next event is parsed. Resolving every
+    placeholder at extraction time keeps a yielded event independent of later parsing.
+    """
+    if isinstance(value, BxmlSub):
+        return materialize(value.get())
+    if isinstance(value, list):
+        return [materialize(item) for item in value]
+    return value
+
+
+def tag_path(path: list[BxmlTag]) -> str:
+    """Render the element path, excluding the root ``Event`` element."""
+    return "/".join(tag.name for tag in path[1:])
+
+
 class BxmlTag:
     name: str
     attributes: dict[str, str | None]
@@ -230,7 +249,7 @@ class Template:
         result_dict = {}
 
         for key, value in self.mapping.items():
-            result_dict[key] = self.subs[value].get()
+            result_dict[key] = materialize(self.subs[value])
 
         for template in self.child_templates:
             result_dict.update(template.as_map())
@@ -249,7 +268,7 @@ class Template:
             self._get_map_recursive(obj.element, path, collection)
 
         elif isinstance(obj, BxmlSub):
-            self._get_map_recursive(obj.get(), path, collection)
+            self._get_map_recursive(materialize(obj), path, collection)
 
         elif isinstance(obj, BxmlTag):
             for child in obj.children:
@@ -258,19 +277,23 @@ class Template:
             if obj.name == "Event":
                 return
 
+            location = tag_path([*path, obj])
             for key, value in obj.attributes.items():
                 if obj.name == "Data" and key == "Name":
                     continue
 
-                collection[obj.name + "_" + key] = value
+                expanded_key = obj.name + "_" + key
+                collection.add_field(expanded_key, materialize(value), name=key, location=location)
         elif isinstance(path[-1], BxmlTag):
             previous_tag: BxmlTag = path[-1]
-            path_str = "_".join([val.name for val in path[2:]])
+            location = tag_path(path)
             if previous_tag.name == "Data" and "Name" in previous_tag.attributes:
-                collection[previous_tag.attributes["Name"]] = obj
+                native_name = previous_tag.attributes["Name"]
+                collection.add_field(native_name, materialize(obj), name=native_name, location=location)
                 return
 
-            collection[path_str] = obj
+            path_str = "_".join(val.name for val in path[2:])
+            collection.add_field(path_str, materialize(obj), name=previous_tag.name, location=location)
 
     def add_child_template(self, tpl: Template) -> None:
         self.child_templates.append(tpl)
